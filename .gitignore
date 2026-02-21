@@ -1,0 +1,22 @@
+# Ignore environment variable files
+.env
+.env.*
+token.json
+
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+#application-specific files
+export_jpg/
+to_delete.csv
+to_delete.txt
+picker_state.json
+client_secret.json
