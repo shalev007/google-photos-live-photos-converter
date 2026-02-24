@@ -30,6 +30,7 @@ STATE_FILE = "picker_state.json"
 CONVERTED_ALBUM_NAME = "Converted JPGs (by script)"
 EXPORT_DIR = "export_jpg"
 TO_DELETE_TXT = "to_delete.csv"
+FAILED_ITEMS_FILE = "failed_items.json"
 
 PAGE_SIZE = 50
 MAX_PAGES = 50  # safety cap
@@ -82,6 +83,20 @@ def load_state():
 def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def load_failed_items():
+    if not os.path.exists(FAILED_ITEMS_FILE):
+        return []
+    with open(FAILED_ITEMS_FILE, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def append_failed_items(new_failures: list):
+    existing = load_failed_items()
+    existing.extend(new_failures)
+    with open(FAILED_ITEMS_FILE, "w", encoding="utf-8") as f:
+        json.dump(existing, f, ensure_ascii=False, indent=2)
 
 
 # ---------------- Albums (app-created) ----------------
@@ -194,23 +209,34 @@ def list_picked_items(creds, session_name: str):
             break
 
 
-def download_from_baseurl(creds, base_url: str, mime_type: str) -> bytes:
+def download_from_baseurl(creds, base_url: str, mime_type: str, max_retries: int = 4) -> bytes:
     # refresh token if needed
     if creds.expired and creds.refresh_token:
         creds.refresh(Request())
 
     # For images use "=d", for videos use "=dv"
     suffix = "=dv" if mime_type.startswith("video/") else "=d"
-
+    url = base_url + suffix
     headers = {"Authorization": f"Bearer {creds.token}"}
-    r = requests.get(base_url + suffix, headers=headers, timeout=120)
 
-    # Debug on failures
-    if r.status_code == 403:
-        raise RuntimeError(f"403 downloading content. Body (first 200): {r.text[:200]}")
+    last_error = None
+    for attempt in range(max_retries):
+        r = requests.get(url, headers=headers, timeout=120)
+        if r.status_code == 403:
+            raise RuntimeError(f"403 downloading content. Body (first 200): {r.text[:200]}")
+        if r.ok:
+            return r.content
+        # Retry on server errors (5xx) or rate limit (429)
+        if r.status_code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
+            wait = (2 ** attempt) + 1  # 2, 3, 5, 9 seconds
+            print(f"    HTTP {r.status_code}, retrying in {wait}s (attempt {attempt + 1}/{max_retries})...")
+            time.sleep(wait)
+            last_error = None
+            continue
+        last_error = r
+        break
 
-    r.raise_for_status()
-    return r.content
+    raise RuntimeError(f"Download failed: HTTP {last_error.status_code} for url: {url}")
 
 
 # ---------------- Steps ----------------
@@ -269,6 +295,8 @@ def step_convert():
 
     converted_files = []
     picked_info = []
+    failed_items = []
+    run_ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 
     for i, item in enumerate(picked, start=1):
         # PickedMediaItem structure: has mediaFile with baseUrl + filename + mimeType, etc.
@@ -276,13 +304,33 @@ def step_convert():
         base_url = media_file.get("baseUrl")
         filename = media_file.get("filename", f"picked_{i}")
         mime_type = media_file.get("mimeType", "")
+        item_id = item.get("id", "")
 
         if not base_url:
-            print(f"Skipping item (no baseUrl): {item.get('id')}")
+            print(f"Skipping item (no baseUrl): {item_id}")
+            failed_items.append({
+                "filename": filename,
+                "item_id": item_id,
+                "session_name": session_name,
+                "reason": "no_base_url",
+                "run": run_ts,
+            })
             continue
 
         print(f"[{i}/{len(picked)}] Downloading: {filename} ({mime_type})")
-        raw = download_from_baseurl(creds, base_url, mime_type)
+        try:
+            raw = download_from_baseurl(creds, base_url, mime_type)
+        except Exception as e:
+            print(f"    Skipping (download failed): {e}")
+            failed_items.append({
+                "filename": filename,
+                "item_id": item_id,
+                "session_name": session_name,
+                "reason": "download_failed",
+                "message": str(e)[:500],
+                "run": run_ts,
+            })
+            continue
 
         # Convert to JPG
         try:
@@ -300,15 +348,27 @@ def step_convert():
 
             print(f"    Saved JPG: {out_path}")
             converted_files.append(out_name)
-            picked_info.append([filename, item.get('id',''), session_name])
+            picked_info.append([filename, item_id, session_name])
 
         except Exception as e:
             print(f"    Error converting {filename}: {e}")
+            failed_items.append({
+                "filename": filename,
+                "item_id": item_id,
+                "session_name": session_name,
+                "reason": "conversion_failed",
+                "message": str(e)[:500],
+                "run": run_ts,
+            })
 
     # Save to state
     state["converted_files"] = converted_files
     state["picked_items"] = picked_info
     save_state(state)
+
+    if failed_items:
+        append_failed_items(failed_items)
+        print(f"\nRecorded {len(failed_items)} failed item(s) in '{FAILED_ITEMS_FILE}' (for retry later).")
 
     print(f"\nConverted {len(converted_files)} items to JPG in '{EXPORT_DIR}'.")
     print("Run [U] to upload them to Google Photos.")
@@ -387,9 +447,24 @@ def step_upload():
     save_state(state)
 
 
+def step_show_failed():
+    failed = load_failed_items()
+    if not failed:
+        print(f"\nNo failed items recorded in '{FAILED_ITEMS_FILE}'.")
+        return
+    print(f"\nFailed items ({len(failed)} total) in '{FAILED_ITEMS_FILE}':")
+    by_reason = {}
+    for entry in failed:
+        r = entry.get("reason", "?")
+        by_reason.setdefault(r, []).append(entry.get("filename", "?"))
+    for reason, filenames in by_reason.items():
+        print(f"  [{reason}] {len(filenames)}: {', '.join(filenames[:5])}{' ...' if len(filenames) > 5 else ''}")
+    print("\nTo retry: run [P] and select these photos again, then [C].")
+
+
 def main_menu():
     while True:
-        print("\n[P] PICK | [C] CONVERT | [U] UPLOAD | [Q] QUIT")
+        print("\n[P] PICK | [C] CONVERT | [U] UPLOAD | [F] FAILED | [Q] QUIT")
         choice = input("Action: ").strip().upper()
         if choice == "P":
             step_pick()
@@ -397,6 +472,8 @@ def main_menu():
             step_convert()
         elif choice == "U":
             step_upload()
+        elif choice == "F":
+            step_show_failed()
         elif choice == "Q":
             break
 
